@@ -1,0 +1,4 @@
+project_id = "focus-flow"
+
+[functions.flow-coach]
+verify_jwt = true
