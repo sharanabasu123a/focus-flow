@@ -8,6 +8,15 @@ import Onboarding from "./components/Onboarding";
 import Welcome from "./components/Welcome";
 import { dateKey, initialData, mergeSavedData, readSavedData } from "./data";
 import { supabase, supabaseConfigError } from "./lib/supabase";
+import {
+  chooseVerifiedAccountStart,
+  clearAccountLocalData,
+  readAccountLocalData,
+  readLegacyLocalData,
+  writeAccountLocalData,
+  writeLegacyLocalData,
+} from "./lib/localData";
+import { AccountSessionGuard, enqueueAccountSnapshot } from "./lib/accountSession";
 
 const AnalyticsScreen = lazy(() => import("./screens/Analytics"));
 const Coach = lazy(() => import("./screens/Coach"));
@@ -17,11 +26,26 @@ const FocusPage = lazy(() => import("./screens/FocusPage"));
 const Rewards = lazy(() => import("./screens/Rewards"));
 const Settings = lazy(() => import("./screens/Settings"));
 
-async function saveCloudSnapshot(userId, snapshot) {
-  const { error } = await supabase
-    .from("focus_flow_data")
-    .upsert({ user_id: userId, data: snapshot, updated_at: new Date().toISOString() }, { onConflict: "user_id" });
-  if (error) throw error;
+async function saveCloudSnapshot(guard, token, snapshot) {
+  const result = await guard.execute(token, async (signal) => {
+    const { error } = await supabase
+      .from("focus_flow_data")
+      .upsert({ user_id: token.userId, data: snapshot, updated_at: new Date().toISOString() }, { onConflict: "user_id" })
+      .abortSignal(signal);
+    if (error) throw error;
+  });
+  return result.current;
+}
+
+function enqueueCloudSnapshot(queueRef, guard, token, snapshot, validate = () => true) {
+  return enqueueAccountSnapshot(
+    queueRef.current,
+    guard,
+    token,
+    snapshot,
+    (value, signal) => saveCloudSnapshot(guard, { ...token, signal }, value),
+    validate,
+  );
 }
 
 export default function App() {
@@ -36,17 +60,34 @@ export default function App() {
   const [cloudError, setCloudError] = useState("");
   const [cloudConflict, setCloudConflict] = useState(null);
   const [conflictBusy, setConflictBusy] = useState(false);
+  const [cleanupRecoveryUserId, setCleanupRecoveryUserId] = useState(null);
   const dataRef = useRef(data);
+  const accountIdRef = useRef(null);
+  const dataOwnerRef = useRef("anonymous");
+  const cloudReadyRef = useRef(false);
+  const cloudConflictRef = useRef(null);
+  const sessionGuardRef = useRef(new AccountSessionGuard());
+  const cloudWriteQueueRef = useRef(new Map());
+  const connectionRef = useRef(null);
+  const authStateSequenceRef = useRef(0);
+  const cleanupRecoveryUserIdRef = useRef(null);
   const toastTimeout = useRef(0);
   dataRef.current = data;
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem("focus-flow-state", JSON.stringify(data));
-    } catch (error) {
-      console.error("Could not save Focus Flow data.", error);
+    if (dataRef.current !== data) return;
+    const owner = dataOwnerRef.current;
+    if (owner === "anonymous") {
+      writeLegacyLocalData(data);
+    } else if (
+      owner
+      && owner.kind === "account"
+      && cloudReadyRef.current
+      && sessionGuardRef.current.userId === owner.userId
+    ) {
+      writeAccountLocalData(owner.userId, data);
     }
-  }, [data]);
+  }, [data, cloudReady]);
 
   useEffect(() => {
     if (stage !== "app") return undefined;
@@ -66,31 +107,111 @@ export default function App() {
     toastTimeout.current = window.setTimeout(() => setToast(""), 3000);
   }, []);
 
-  const connectAccount = useCallback(async (user) => {
-    if (!supabase) return;
-    setAccount(user);
+  const showAnonymousData = useCallback((status = "signed-out", error = "") => {
+    sessionGuardRef.current.invalidate();
+    accountIdRef.current = null;
+    connectionRef.current = null;
+    dataOwnerRef.current = "anonymous";
+    cloudReadyRef.current = false;
+    cloudConflictRef.current = null;
+    const anonymousData = readLegacyLocalData(initialData);
+    dataRef.current = anonymousData;
+    setData(anonymousData);
+    setAccount(null);
     setCloudReady(false);
-    setCloudStatus("loading");
-    setCloudError("");
-    try {
-      const { data: row, error } = await supabase
-        .from("focus_flow_data")
-        .select("data")
-        .eq("user_id", user.id)
-        .maybeSingle();
-      if (error) throw error;
-      if (row) {
-        setCloudConflict({ userId: user.id, data: mergeSavedData(row.data) });
-        setCloudStatus("conflict");
-        return;
+    setCloudConflict(null);
+    setConflictBusy(false);
+    setCloudError(error);
+    setCloudStatus(status);
+  }, []);
+
+  const connectAccount = useCallback(async (user) => {
+    if (!supabase || !user?.id) return;
+    if (connectionRef.current?.userId === user.id) return connectionRef.current.promise;
+
+    const operation = async () => {
+      const guard = sessionGuardRef.current;
+      guard.transition(user.id);
+      const token = guard.capture(user.id);
+      accountIdRef.current = user.id;
+      dataOwnerRef.current = null;
+      cloudReadyRef.current = false;
+      cloudConflictRef.current = null;
+      setAccount(user);
+      setCloudReady(false);
+      setCloudConflict(null);
+      setConflictBusy(false);
+      setCloudStatus("loading");
+      setCloudError("");
+      const isolatedData = initialData();
+      dataRef.current = isolatedData;
+      setData(isolatedData);
+      setPage("home");
+      setStage("welcome");
+
+      try {
+        const lookup = await guard.execute(token, async (signal) => {
+          const { data: row, error } = await supabase
+            .from("focus_flow_data")
+            .select("data")
+            .eq("user_id", user.id)
+            .maybeSingle()
+            .abortSignal(signal);
+          if (error) throw error;
+          return row;
+        });
+        if (!lookup.current || !guard.isCurrent(token)) return;
+        const accountLocal = readAccountLocalData(user.id, initialData);
+        if (lookup.value) {
+          const conflict = {
+            userId: user.id,
+            generation: token.generation,
+            cloudData: mergeSavedData(lookup.value.data),
+            localData: accountLocal ? mergeSavedData(accountLocal) : null,
+          };
+          cloudConflictRef.current = conflict;
+          setCloudConflict(conflict);
+          setCloudStatus("conflict");
+          return;
+        }
+
+        const accountData = chooseVerifiedAccountStart(
+          accountLocal ? mergeSavedData(accountLocal) : null,
+          initialData,
+        );
+        if (!guard.isCurrent(token)) return;
+        dataOwnerRef.current = { kind: "account", userId: user.id };
+        dataRef.current = accountData;
+        setData(accountData);
+        setStage(accountData.hasOnboarded ? "app" : "welcome");
+        writeAccountLocalData(user.id, accountData);
+        const saved = await enqueueCloudSnapshot(
+          cloudWriteQueueRef,
+          guard,
+          token,
+          accountData,
+          () => dataOwnerRef.current?.userId === user.id && dataRef.current === accountData,
+        );
+        if (!saved || !guard.isCurrent(token)) return;
+        cloudReadyRef.current = true;
+        setCloudReady(true);
+        setCloudStatus("synced");
+      } catch (error) {
+        if (!guard.isCurrent(token)) return;
+        console.error("Could not connect the Focus Flow account.", error);
+        setCloudError(error.message || "Could not load your account data.");
+        setCloudStatus("error");
+      } finally {
+        guard.cancel(token);
       }
-      await saveCloudSnapshot(user.id, dataRef.current);
-      setCloudReady(true);
-      setCloudStatus("synced");
-    } catch (error) {
-      console.error("Could not connect the Focus Flow account.", error);
-      setCloudError(error.message || "Could not load your account data.");
-      setCloudStatus("error");
+    };
+
+    const promise = operation();
+    connectionRef.current = { userId: user.id, promise };
+    try {
+      await promise;
+    } finally {
+      if (connectionRef.current?.promise === promise) connectionRef.current = null;
     }
   }, []);
 
@@ -100,8 +221,10 @@ export default function App() {
       return undefined;
     }
     let active = true;
+    const initialAuthSequence = authStateSequenceRef.current;
     supabase.auth.getSession().then(({ data: sessionData, error }) => {
       if (!active) return;
+      if (authStateSequenceRef.current !== initialAuthSequence) return;
       if (error) {
         console.error("Could not restore the Supabase session.", error);
         setCloudError(error.message);
@@ -116,40 +239,51 @@ export default function App() {
       setCloudError(error.message || "Could not restore your sign-in.");
       setCloudStatus("error");
     });
-    const { data: authData } = supabase.auth.onAuthStateChange((event) => {
+    const { data: authData } = supabase.auth.onAuthStateChange((event, session) => {
+      authStateSequenceRef.current += 1;
       if (event === "SIGNED_OUT") {
-        setAccount(null);
-        setCloudReady(false);
-        setCloudConflict(null);
-        setCloudError("");
-        setCloudStatus("signed-out");
+        showAnonymousData();
+      } else if (session?.user && accountIdRef.current !== session.user.id) {
+        void connectAccount(session.user);
       }
     });
     return () => {
       active = false;
       authData.subscription.unsubscribe();
     };
-  }, [connectAccount]);
+  }, [connectAccount, showAnonymousData]);
 
   useEffect(() => {
     if (!supabase || !account || !cloudReady) return undefined;
-    let active = true;
+    const guard = sessionGuardRef.current;
+    if (dataOwnerRef.current?.userId !== account.id || dataRef.current !== data) return undefined;
+    const token = guard.capture(account.id);
+    if (!token) return undefined;
     const timeout = window.setTimeout(async () => {
+      if (!guard.isCurrent(token) || dataOwnerRef.current?.userId !== account.id || dataRef.current !== data) return;
       setCloudStatus("saving");
       setCloudError("");
       try {
-        await saveCloudSnapshot(account.id, data);
-        if (active) setCloudStatus("synced");
+        const saved = await enqueueCloudSnapshot(
+          cloudWriteQueueRef,
+          guard,
+          token,
+          data,
+          () => dataOwnerRef.current?.userId === account.id && dataRef.current === data,
+        );
+        if (saved && guard.isCurrent(token) && dataOwnerRef.current?.userId === account.id && dataRef.current === data) {
+          setCloudStatus("synced");
+        }
       } catch (error) {
-        if (!active) return;
+        if (!guard.isCurrent(token)) return;
         console.error("Could not sync Focus Flow data.", error);
         setCloudError(error.message || "Could not sync your latest changes.");
         setCloudStatus("error");
       }
     }, 500);
     return () => {
-      active = false;
       window.clearTimeout(timeout);
+      guard.cancel(token);
     };
   }, [data, account, cloudReady]);
 
@@ -172,35 +306,218 @@ export default function App() {
 
   const signOut = useCallback(async () => {
     if (!supabase) return;
-    const { error } = await supabase.auth.signOut();
-    if (error) throw error;
+    showAnonymousData("loading");
+    const logoutGeneration = sessionGuardRef.current.generation;
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+      if (sessionGuardRef.current.generation === logoutGeneration && !sessionGuardRef.current.userId) {
+        setCloudStatus("signed-out");
+      }
+    } catch (error) {
+      if (sessionGuardRef.current.generation === logoutGeneration && !sessionGuardRef.current.userId) {
+        setCloudStatus("error");
+        setCloudError(error.message || "Could not complete sign-out. Account data remains hidden on this device.");
+      }
+      throw error;
+    }
+  }, [showAnonymousData]);
+
+  const deleteAccount = useCallback(async () => {
+    if (!supabase || !account) throw new Error("Sign in before deleting an account.");
+    const guard = sessionGuardRef.current;
+    if (guard.userId !== account.id || !cloudReadyRef.current) {
+      throw new Error("Wait for account sync to finish before deleting this account.");
+    }
+    const token = guard.capture(account.id);
+    if (!token) throw new Error("Your account session changed. Sign in again before deleting it.");
+    cloudReadyRef.current = false;
+    setCloudReady(false);
+    let cloudDeleted = false;
+    try {
+      const deletion = await guard.execute(token, async (signal) => {
+        const { data: result, error } = await supabase.functions.invoke("delete-account", { body: {}, signal });
+        if (error) {
+          let message = error.message || "The account could not be deleted.";
+          if (error.context instanceof Response) {
+            const details = await error.context.json().catch(() => null);
+            if (typeof details?.error === "string") message = details.error;
+          }
+          throw new Error(message);
+        }
+        if (result?.deleted !== true) throw new Error("The account deletion response was not confirmed.");
+      });
+      if (!deletion.current || !guard.isCurrent(token) || accountIdRef.current !== account.id) {
+        throw new Error("Account deletion was interrupted because the signed-in account changed.");
+      }
+
+      cloudDeleted = true;
+      const deletedUserId = account.id;
+      guard.invalidate();
+      accountIdRef.current = null;
+      connectionRef.current = null;
+      dataOwnerRef.current = null;
+      cloudReadyRef.current = false;
+      cloudConflictRef.current = null;
+      let localCleanupError = null;
+      try {
+        clearAccountLocalData(deletedUserId);
+        cleanupRecoveryUserIdRef.current = null;
+        setCleanupRecoveryUserId(null);
+      } catch (error) {
+        localCleanupError = error;
+        cleanupRecoveryUserIdRef.current = deletedUserId;
+        setCleanupRecoveryUserId(deletedUserId);
+        console.error("Cloud account deleted, but browser cleanup failed.", error);
+      }
+
+      try {
+        const { error } = await supabase.auth.signOut({ scope: "local" });
+        if (error) throw error;
+      } catch (error) {
+        console.error("Cloud account deleted, but local sign-out failed.", error);
+      }
+      showAnonymousData(localCleanupError ? "error" : "signed-out");
+
+      if (localCleanupError) {
+        throw new Error("The account was deleted in the cloud, but its local browser snapshot could not be cleared. Use the recovery action in Settings.");
+      }
+    } catch (error) {
+      if (!cloudDeleted && guard.isCurrent(token) && accountIdRef.current === account.id) {
+        cloudReadyRef.current = true;
+        setCloudReady(true);
+        setCloudStatus("error");
+        setCloudError(error.message || "The account could not be deleted.");
+      }
+      throw error;
+    } finally {
+      guard.cancel(token);
+    }
+  }, [account, showAnonymousData]);
+
+  const retryLocalCleanup = useCallback(() => {
+    const userId = cleanupRecoveryUserIdRef.current;
+    if (!userId) return;
+    clearAccountLocalData(userId);
+    cleanupRecoveryUserIdRef.current = null;
+    setCleanupRecoveryUserId(null);
+    setCloudError("");
+    setCloudStatus("signed-out");
   }, []);
 
   const retryCloudSync = useCallback(() => {
     if (account) void connectAccount(account);
   }, [account, connectAccount]);
 
+  const importLegacyData = useCallback(async () => {
+    if (!account || !cloudReadyRef.current || sessionGuardRef.current.userId !== account.id) {
+      throw new Error("Sign in and finish account sync before importing device data.");
+    }
+    const guard = sessionGuardRef.current;
+    const token = guard.capture(account.id);
+    if (!token) throw new Error("Your account session changed. Import cancelled.");
+    const confirmed = window.confirm(
+      "Import the previous anonymous browser copy into this account? This replaces the account copy and can also replace the current signed-in account data.",
+    );
+    if (!confirmed) {
+      guard.cancel(token);
+      throw new Error("Import cancelled.");
+    }
+    if (!guard.isCurrent(token) || accountIdRef.current !== account.id || !cloudReadyRef.current) {
+      guard.cancel(token);
+      throw new Error("The signed-in account changed. Import cancelled.");
+    }
+    const legacyData = mergeSavedData(readLegacyLocalData(initialData));
+    setCloudStatus("saving");
+    try {
+      const imported = await guard.run(token, async () => {
+        const saved = await enqueueCloudSnapshot(
+          cloudWriteQueueRef,
+          guard,
+          token,
+          legacyData,
+          () => accountIdRef.current === account.id && cloudReadyRef.current,
+        );
+        if (!saved) throw new Error("The signed-in account changed during import.");
+        return legacyData;
+      }, (snapshot) => {
+        if (!guard.isCurrent(token) || accountIdRef.current !== account.id || !cloudReadyRef.current) return;
+        dataOwnerRef.current = { kind: "account", userId: account.id };
+        dataRef.current = snapshot;
+        writeAccountLocalData(account.id, snapshot);
+        setData(snapshot);
+        setStage(snapshot.hasOnboarded ? "app" : "welcome");
+        setCloudStatus("synced");
+      });
+      if (!imported || !guard.isCurrent(token) || accountIdRef.current !== account.id || !cloudReadyRef.current) {
+        throw new Error("The signed-in account changed before the import completed. No local account data was changed.");
+      }
+    } catch (error) {
+      if (guard.isCurrent(token)) {
+        setCloudError(error.message || "Could not import the browser copy.");
+        setCloudStatus("error");
+      }
+      throw error;
+    } finally {
+      guard.cancel(token);
+    }
+  }, [account]);
+
   const resolveCloudConflict = useCallback(async (useCloudData) => {
-    if (!cloudConflict) return;
+    const conflict = cloudConflictRef.current;
+    if (
+      !conflict
+      || conflict !== cloudConflict
+      || conflict.generation !== sessionGuardRef.current.generation
+      || sessionGuardRef.current.userId !== conflict.userId
+      || accountIdRef.current !== conflict.userId
+    ) return;
+    const guard = sessionGuardRef.current;
+    const token = guard.capture(conflict.userId);
+    if (!token) return;
     setConflictBusy(true);
     setCloudError("");
     try {
-      if (useCloudData) {
-        setData(cloudConflict.data);
-        setStage(cloudConflict.data.hasOnboarded ? "app" : "welcome");
-      } else {
-        await saveCloudSnapshot(cloudConflict.userId, dataRef.current);
+      const selectedData = useCloudData ? conflict.cloudData : conflict.localData;
+      if (!selectedData) {
+        throw new Error("No verified account-local copy is available.");
       }
-      setCloudConflict(null);
-      setCloudReady(true);
-      setCloudStatus("synced");
+      if (!guard.isCurrent(token) || cloudConflictRef.current !== conflict) return;
+      const resolved = await guard.run(token, async () => {
+        if (!useCloudData) {
+          const saved = await enqueueCloudSnapshot(
+            cloudWriteQueueRef,
+            guard,
+            token,
+            selectedData,
+            () => cloudConflictRef.current === conflict && accountIdRef.current === conflict.userId,
+          );
+          if (!saved) throw new Error("The signed-in account changed during conflict resolution.");
+        }
+        return selectedData;
+      }, (snapshot) => {
+        if (!guard.isCurrent(token) || cloudConflictRef.current !== conflict) return;
+        dataOwnerRef.current = { kind: "account", userId: conflict.userId };
+        dataRef.current = snapshot;
+        writeAccountLocalData(conflict.userId, snapshot);
+        setData(snapshot);
+        setStage(snapshot.hasOnboarded ? "app" : "welcome");
+        cloudConflictRef.current = null;
+        setCloudConflict(null);
+        cloudReadyRef.current = true;
+        setCloudReady(true);
+        setCloudStatus("synced");
+      });
+      if (!resolved || !guard.isCurrent(token) || cloudConflictRef.current === conflict) return;
       notify(useCloudData ? "Your account’s focus space is ready" : "This device’s focus space is now in your account");
     } catch (error) {
+      if (!guard.isCurrent(token) || cloudConflictRef.current !== conflict) return;
       console.error("Could not resolve the Focus Flow sync choice.", error);
       setCloudError(error.message || "Could not save your chosen copy.");
       setCloudStatus("conflict");
     } finally {
-      setConflictBusy(false);
+      if (guard.isCurrent(token)) setConflictBusy(false);
+      guard.cancel(token);
     }
   }, [cloudConflict, notify]);
 
@@ -279,7 +596,14 @@ export default function App() {
   const resetData = useCallback(() => {
     const storageScope = account ? "this browser and your synced account" : "this browser";
     if (!window.confirm(`Start over? This clears your Focus Flow data saved in ${storageScope}.`)) return;
-    setData(initialData());
+    const reset = initialData();
+    setData(reset);
+    dataRef.current = reset;
+    if (account) {
+      writeAccountLocalData(account.id, reset);
+    } else {
+      writeLegacyLocalData(reset);
+    }
     setPage("home");
     setStage("welcome");
     notify(account ? "Your Focus Flow data has been reset" : "Your local Focus Flow data has been reset");
@@ -319,7 +643,7 @@ export default function App() {
               : <Onboarding onBack={() => setStage("welcome")} onFinish={finishOnboarding} initialName={data.hasOnboarded ? data.profile.name : ""} />}
           </motion.div>
         </AnimatePresence>
-        {cloudConflict && <CloudConflictDialog busy={conflictBusy} error={cloudError} onUseCloud={() => resolveCloudConflict(true)} onKeepLocal={() => resolveCloudConflict(false)} />}
+          {cloudConflict && <CloudConflictDialog busy={conflictBusy} error={cloudError} hasLocalCopy={Boolean(cloudConflict.localData)} onUseCloud={() => resolveCloudConflict(true)} onKeepLocal={() => resolveCloudConflict(false)} />}
       </>
     );
   }
@@ -364,7 +688,7 @@ export default function App() {
       pageContent = <Rewards xp={data.xp} sessions={data.sessions} tasks={data.tasks} claimedRewards={data.claimedRewards} onClaim={claimReward} onToast={notify} />;
       break;
     case "settings":
-      pageContent = <Settings profile={data.profile} backupData={data} settings={data.settings} account={account} onProfileChange={saveProfile} onSettingChange={changeSetting} onReset={resetData} onToast={notify} accountPanel={<AccountPanel user={account} status={cloudStatus} error={cloudError} isConfigured={Boolean(supabase)} configError={supabaseConfigError} onSignIn={signIn} onSignUp={signUp} onSignOut={signOut} onRetry={retryCloudSync} />} />;
+      pageContent = <Settings profile={data.profile} backupData={data} settings={data.settings} account={account} onProfileChange={saveProfile} onSettingChange={changeSetting} onReset={resetData} onToast={notify} accountPanel={<AccountPanel user={account} status={cloudStatus} error={cloudError} isConfigured={Boolean(supabase)} configError={supabaseConfigError} onSignIn={signIn} onSignUp={signUp} onSignOut={signOut} onRetry={retryCloudSync} onImportLegacy={importLegacyData} onDeleteAccount={deleteAccount} cleanupRecoveryPending={Boolean(cleanupRecoveryUserId)} onRetryLocalCleanup={retryLocalCleanup} />} />;
       break;
     default:
       pageContent = <Dashboard {...props} onAddTask={addTask} onToggleTask={toggleTask} />;
@@ -376,7 +700,7 @@ export default function App() {
         <div className="gsap-entrance"><Suspense fallback={<div className="screen-loading"><span />Opening your space…</div>}>{pageContent}</Suspense></div>
       </AppShell>
       <Toast message={toast} />
-      {cloudConflict && <CloudConflictDialog busy={conflictBusy} error={cloudError} onUseCloud={() => resolveCloudConflict(true)} onKeepLocal={() => resolveCloudConflict(false)} />}
+      {cloudConflict && <CloudConflictDialog busy={conflictBusy} error={cloudError} hasLocalCopy={Boolean(cloudConflict.localData)} onUseCloud={() => resolveCloudConflict(true)} onKeepLocal={() => resolveCloudConflict(false)} />}
     </motion.div>
   );
 }

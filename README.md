@@ -50,17 +50,37 @@ The coach uses an authenticated Supabase Edge Function; the OpenAI API key is on
    supabase secrets set OPENAI_API_KEY=YOUR_OPENAI_API_KEY
    ```
 
+   Set the production browser origins if they differ from the local defaults:
+
+   ```sh
+   supabase secrets set FOCUS_FLOW_ALLOWED_ORIGINS=https://your-app.example.com
+   ```
+
+   The Edge Function also requires the automatic Supabase function environment variables `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY`. Deploy through Supabase so these server-only values remain available; never add the service-role key to Vite environment variables.
+
 2. Deploy the function:
 
    ```sh
    supabase functions deploy flow-coach
    ```
+   Deploy account deletion separately:
+   ```sh
+   supabase functions deploy delete-account
+   ```
 
    `supabase/config.toml` requires JWT verification for this function. The function validates the request and sends the user's message plus a small, task-name-free study summary to OpenAI. The coach view discloses what is shared before a user sends a live request.
 3. Sign in to the app and open **Flow coach**. Without a configured OpenAI secret or deployed function, the coach displays the service error; it does not pretend an AI response succeeded.
+
+The function accepts at most 12 KiB of UTF-8 request data and streams the body under that limit. Per-user usage is reserved atomically before provider calls (20 requests and 50,000 reserved tokens per hour; 100 requests and 200,000 reserved tokens per day). Reservations account for the UTF-8 prompt size, completion allowance, and framing headroom; successful responses are settled to provider-reported usage, while ambiguous provider failures retain their reservation.
 
 ## Current boundaries
 
 - Focus app selections and focus rules are preferences only; a browser app cannot block other installed apps or silence their notifications.
 - The service worker/offline app shell does not make Supabase auth, cloud sync, or the hosted AI coach available offline.
 - Sample sessions are demo content and appear in analytics until replaced by the user's activity.
+
+## Account deletion
+
+Open **Settings → Account & cloud sync** and use **Delete account and cloud data**. Deletion requires an authenticated session and uses a server-side Supabase Edge Function to delete the verified Auth user. Existing foreign-key cascades remove the user's `focus_flow_data`, hourly and daily coach usage, and usage reservation rows.
+
+After server confirmation, Focus Flow clears only that account's account-scoped browser snapshot and switches the device to its separate legacy/anonymous data bucket. It does not silently clear other account snapshots or the legacy browser copy. If browser cleanup fails after successful cloud deletion, the UI reports the partial state explicitly rather than claiming a complete deletion.

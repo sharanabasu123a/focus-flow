@@ -100,3 +100,38 @@ export function getWeekData(sessions, days = 7) {
     return { day: date.toLocaleDateString("en", { weekday: "short" }), minutes, goal: 120 };
   });
 }
+
+export function getDailyFocusMinutes(sessions, date = new Date()) {
+  const key = dateKey(date);
+  return sessions
+    .filter((session) => session.type === "focus" && dateKey(session.startedAt) === key)
+    .reduce((sum, session) => sum + session.durationMinutes, 0);
+}
+
+export function getLifetimeFocusMinutes(sessions) {
+  return sessions
+    .filter((session) => session.type === "focus")
+    .reduce((sum, session) => sum + session.durationMinutes, 0);
+}
+
+export function getFocusMinutesForPeriod(sessions, days = 7, referenceDate = new Date()) {
+  const endKey = dateKey(referenceDate);
+  const cursor = new Date(referenceDate);
+  cursor.setHours(0, 0, 0, 0);
+  cursor.setDate(cursor.getDate() - Math.max(0, days - 1));
+  const startKey = dateKey(cursor);
+
+  return sessions
+    .filter((session) => {
+      if (session.type !== "focus") return false;
+      const key = dateKey(session.startedAt);
+      return key >= startKey && key <= endKey;
+    })
+    .reduce((sum, session) => sum + session.durationMinutes, 0);
+}
+
+export function getPeriodGoalProgress(focusMinutes, dailyGoalMinutes, periodDays) {
+  if (!Number.isFinite(focusMinutes) || !Number.isFinite(dailyGoalMinutes) || !Number.isFinite(periodDays)) return 0;
+  if (focusMinutes <= 0 || dailyGoalMinutes <= 0 || periodDays <= 0) return 0;
+  return Math.min(100, Math.round((focusMinutes / (dailyGoalMinutes * periodDays)) * 100));
+}

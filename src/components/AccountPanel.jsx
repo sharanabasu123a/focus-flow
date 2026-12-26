@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertCircle, CheckCircle2, Cloud, CloudOff, LoaderCircle, LockKeyhole, LogIn, LogOut, UserPlus } from "lucide-react";
+import { AlertCircle, CheckCircle2, Cloud, CloudOff, LoaderCircle, LockKeyhole, LogIn, LogOut, Trash2, UserPlus } from "lucide-react";
 
 const statusLabels = {
   local: "Browser-only mode",
@@ -21,12 +21,17 @@ export default function AccountPanel({
   onSignUp,
   onSignOut,
   onRetry,
+  onImportLegacy,
+  onDeleteAccount,
+  cleanupRecoveryPending,
+  onRetryLocalCleanup,
 }) {
   const [mode, setMode] = useState("sign_in");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [deleteConfirm, setDeleteConfirm] = useState(false);
   const isSyncing = status === "loading" || status === "saving";
 
   async function submit(event) {
@@ -62,19 +67,52 @@ export default function AccountPanel({
     }
   }
 
+  async function deleteAccount() {
+    if (!onDeleteAccount) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      await onDeleteAccount();
+      setMessage("Account and cloud data deleted. Your signed-out browser copy remains separate.");
+      setDeleteConfirm(false);
+    } catch (requestError) {
+      setMessage(requestError.message || "The account could not be deleted.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <section className="card account-panel settings-section">
       <div className="settings-section-head">
         <span className="settings-section-icon"><Cloud size={18} /></span>
         <div><h2>Account & cloud sync</h2><p>Your local copy remains available if you sign out or go offline.</p></div>
       </div>
+      {cleanupRecoveryPending && <div className="account-message account-error"><AlertCircle size={14} />The account was deleted in the cloud, but its local browser snapshot still needs clearing.<button type="button" className="account-secondary-action" onClick={async () => { setBusy(true); setMessage(""); try { await onRetryLocalCleanup(); setMessage("The deleted account’s browser snapshot was cleared."); } catch (requestError) { setMessage(requestError.message || "Could not clear the account’s browser snapshot."); } finally { setBusy(false); } }} disabled={busy}>Retry local cleanup</button></div>}
       {user ? (
         <div className="account-connected">
           <div className="account-connected-user"><span className="account-connected-avatar">{(user.email || "F").slice(0, 1).toUpperCase()}</span><div><strong>{user.email}</strong><small>Signed in to your Focus Flow account</small></div></div>
           <div className={`cloud-status status-${status}`}><span>{isSyncing ? <LoaderCircle size={14} className="status-spin" /> : status === "synced" ? <CheckCircle2 size={14} /> : status === "error" ? <AlertCircle size={14} /> : <Cloud size={14} />}</span>{statusLabels[status] || statusLabels.loading}</div>
           {error && <div className="account-message account-error"><AlertCircle size={14} />{error}</div>}
           {status === "error" && <button className="account-secondary-action" onClick={onRetry}><Cloud size={14} /> Try cloud sync again</button>}
+          {onImportLegacy && status === "synced" && <button className="account-secondary-action" onClick={async () => { setBusy(true); setMessage(""); try { await onImportLegacy(); setMessage("The legacy browser copy was explicitly imported into this account."); } catch (requestError) { if (requestError.message !== "Import cancelled.") setMessage(requestError.message || "Could not import the browser copy."); } finally { setBusy(false); } }} disabled={busy}><Cloud size={14} /> Import legacy browser data</button>}
           <button className="account-signout" onClick={signOut} disabled={busy}><LogOut size={14} /> Sign out</button>
+          {onDeleteAccount && (
+            <div className="account-delete-zone">
+              {!deleteConfirm ? (
+                <button type="button" className="account-delete-button" onClick={() => setDeleteConfirm(true)} disabled={busy}><Trash2 size={14} /> Delete account and cloud data</button>
+              ) : (
+                <div className="account-delete-confirm">
+                  <strong>Delete this account permanently?</strong>
+                  <p>This removes your Supabase account, cloud progress, and this account’s browser snapshot. It does not automatically delete the separate anonymous browser copy.</p>
+                  <div>
+                    <button type="button" className="account-delete-confirm-button" onClick={deleteAccount} disabled={busy}>{busy ? "Deleting…" : "Yes, delete everything"}</button>
+                    <button type="button" className="account-mode-toggle" onClick={() => setDeleteConfirm(false)} disabled={busy}>Cancel</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       ) : isConfigured ? (
         <form className="account-form" onSubmit={submit}>

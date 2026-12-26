@@ -2,3 +2,6 @@ project_id = "focus-flow"
 
 [functions.flow-coach]
 verify_jwt = true
+
+[functions.delete-account]
+verify_jwt = true

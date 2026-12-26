@@ -4,7 +4,7 @@ import {
   ArrowDownRight, ArrowRight, ArrowUpRight, BookOpen, Check, Clock3, Flame, Plus,
   Sparkles, Target, Trophy, Zap,
 } from "lucide-react";
-import { dateKey, formatMinutes, getStreak, getWeekData } from "../data";
+import { formatMinutes, getDailyFocusMinutes, getStreak, getWeekData } from "../data";
 import FocusTimer from "../components/FocusTimer";
 
 const greeting = () => {
@@ -24,9 +24,7 @@ function MetricCard({ label, value, meta, icon: Icon, tone, trend }) {
 
 export default function Dashboard({ profile, tasks, sessions, xp, onNavigate, onAddTask, onToggleTask }) {
   const [taskTitle, setTaskTitle] = useState("");
-  const todayKey = dateKey(new Date());
-  const todaySessions = sessions.filter((session) => session.type === "focus" && dateKey(session.startedAt) === todayKey);
-  const todayMinutes = todaySessions.reduce((sum, session) => sum + session.durationMinutes, 0);
+  const todayMinutes = getDailyFocusMinutes(sessions, new Date());
   const todayTasks = tasks.filter((task) => task.due === "Today" || !task.due);
   const doneToday = todayTasks.filter((task) => task.done).length;
   const score = Math.min(100, Math.round((todayMinutes / Math.max(1, profile.dailyGoalMinutes) * 70) + (doneToday / Math.max(1, todayTasks.length) * 30)));
