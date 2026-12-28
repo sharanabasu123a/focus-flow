@@ -3,13 +3,13 @@ import { motion } from "framer-motion";
 import { ArrowRight, CheckCircle2, Coffee, Focus, Sparkles } from "lucide-react";
 import FocusTimer from "../components/FocusTimer";
 
-export default function FocusPage({ profile, sessions, sound, onComplete, onNavigate }) {
+export default function FocusPage({ profile, sessions, sound, task, timerOwner, onComplete, onNavigate }) {
   const [showTip, setShowTip] = useState(true);
   const completedFocus = sessions.filter((session) => session.type === "focus").length;
   return (
     <div className="screen-page focus-page">
       <div className="page-intro"><div><span className="eyebrow">A LITTLE SPACE JUST FOR YOU</span><h1>Focus room<span className="title-period">.</span></h1><p>Give one thing your full attention. The rest can wait.</p></div><div className="page-intro-chip"><span className="live-dot" /> SESSION {String(completedFocus + 1).padStart(2, "0")}</div></div>
-      <FocusTimer preferredMinutes={profile.focusMinutes} sound={sound} onComplete={onComplete} />
+      <FocusTimer preferredMinutes={profile.focusMinutes} sound={sound} task={task} timerOwner={timerOwner} onComplete={onComplete} />
       <div className="focus-lower-grid">
         <section className="card focus-guidance"><span className="guide-icon"><Focus size={17} /></span><div><span className="eyebrow">A GENTLE REMINDER</span><h3>One tab. One task. One moment.</h3><p>You don’t need to feel ready. Just begin, and let the momentum find you.</p></div><span className="guide-decoration">✳</span></section>
         <section className="card break-card"><span className="break-icon"><Coffee size={17} /></span><div><span className="eyebrow">BETWEEN SESSIONS</span><h3>Rest is part of the work.</h3><p>Short break: 5 min <i>·</i> Long break: 15 min</p></div><button className="icon-link" onClick={() => setShowTip(!showTip)} aria-label="Toggle mindful break tip"><ArrowRight size={16} /></button></section>

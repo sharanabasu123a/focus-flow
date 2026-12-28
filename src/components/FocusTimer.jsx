@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { BellRing, Check, Coffee, Pause, Play, RotateCcw, Sparkles, Timer } from "lucide-react";
+import { getFocusTimerStorageKey } from "../lib/focusTimerState";
 
 const modes = [
   { id: "focus", label: "Focus", minutes: 25, icon: Timer },
@@ -27,9 +28,9 @@ function unlockChime() {
   }
 }
 
-function readTimerState(preferredMinutes) {
+function readTimerState(preferredMinutes, storageKey) {
   try {
-    const saved = window.sessionStorage.getItem("focus-flow-timer");
+    const saved = window.sessionStorage.getItem(storageKey);
     if (!saved) return null;
     const timer = JSON.parse(saved);
     if (!modes.some((item) => item.id === timer.mode) || !Number.isFinite(timer.duration)) return null;
@@ -65,13 +66,16 @@ function playChime() {
   }
 }
 
-export default function FocusTimer({ preferredMinutes = 25, sound = true, onComplete, compact = false }) {
-  const [savedState] = useState(() => readTimerState(preferredMinutes));
+export default function FocusTimer({ preferredMinutes = 25, sound = true, onComplete, compact = false, task = null, timerOwner = "anonymous" }) {
+  const storageKey = getFocusTimerStorageKey(timerOwner);
+  const [savedState] = useState(() => readTimerState(preferredMinutes, storageKey));
   const [mode, setMode] = useState(savedState?.mode || "focus");
   const [duration, setDuration] = useState(savedState?.duration || preferredMinutes);
   const [remaining, setRemaining] = useState(savedState?.remaining ?? preferredMinutes * 60);
   const [running, setRunning] = useState(savedState?.running ?? false);
   const [finished, setFinished] = useState(savedState?.finished ?? false);
+  const [activeTask, setActiveTask] = useState(() => savedState?.running ? savedState.task || null : task);
+  const [timerRunId, setTimerRunId] = useState(savedState?.runId || (savedState?.running ? crypto.randomUUID() : ""));
   const [celebrationDismissed, setCelebrationDismissed] = useState(false);
   const endTime = useRef(savedState?.deadline || 0);
   const completionSent = useRef(false);
@@ -80,6 +84,10 @@ export default function FocusTimer({ preferredMinutes = 25, sound = true, onComp
   const circumference = 2 * Math.PI * 112;
   const minutes = String(Math.floor(remaining / 60)).padStart(2, "0");
   const seconds = String(remaining % 60).padStart(2, "0");
+
+  useEffect(() => {
+    if (!running) setActiveTask(task || null);
+  }, [task, running]);
 
   useEffect(() => {
     if (!running) return undefined;
@@ -95,19 +103,20 @@ export default function FocusTimer({ preferredMinutes = 25, sound = true, onComp
     setRunning(false);
     setFinished(true);
     if (sound) playChime();
-    onComplete(mode, duration);
-  }, [remaining, running, mode, duration, sound, onComplete]);
+    onComplete(mode, duration, activeTask, timerRunId);
+  }, [remaining, running, mode, duration, sound, onComplete, activeTask, timerRunId]);
 
   useEffect(() => {
     try {
-      window.sessionStorage.setItem("focus-flow-timer", JSON.stringify({
-        mode, duration, remaining, running, finished,
+      window.sessionStorage.setItem(storageKey, JSON.stringify({
+        mode, duration, remaining, running, finished, runId: timerRunId,
+        task: activeTask ? { id: activeTask.id, title: activeTask.title } : null,
         deadline: running ? endTime.current : 0,
       }));
     } catch (error) {
       console.error("Could not save the focus timer state.", error);
     }
-  }, [mode, duration, remaining, running, finished]);
+  }, [mode, duration, remaining, running, finished, storageKey, timerRunId, activeTask]);
 
   function changeMode(nextMode) {
     const next = modes.find((item) => item.id === nextMode);
@@ -117,6 +126,7 @@ export default function FocusTimer({ preferredMinutes = 25, sound = true, onComp
     setRunning(false);
     setFinished(false);
     setCelebrationDismissed(false);
+    setTimerRunId("");
     completionSent.current = false;
   }
 
@@ -125,6 +135,7 @@ export default function FocusTimer({ preferredMinutes = 25, sound = true, onComp
     setFinished(false);
     setRemaining(duration * 60);
     setCelebrationDismissed(false);
+    setTimerRunId("");
     completionSent.current = false;
   }
 
@@ -134,6 +145,7 @@ export default function FocusTimer({ preferredMinutes = 25, sound = true, onComp
     setDuration(value);
     setRemaining(value * 60);
     setCelebrationDismissed(false);
+    setTimerRunId("");
     completionSent.current = false;
   }
 
@@ -149,6 +161,7 @@ export default function FocusTimer({ preferredMinutes = 25, sound = true, onComp
       setCelebrationDismissed(false);
       completionSent.current = false;
     }
+    if (finished || !timerRunId) setTimerRunId(crypto.randomUUID());
     if (sound) unlockChime();
     endTime.current = Date.now() + (finished ? duration * 60 : remaining) * 1000;
     setRunning(true);
@@ -156,7 +169,7 @@ export default function FocusTimer({ preferredMinutes = 25, sound = true, onComp
 
   return (
     <section className={`timer-card card ${compact ? "timer-card-compact" : ""}`}>
-      <div className="timer-card-head"><div><span className="eyebrow">YOUR FOCUS ROOM</span><h2>{mode === "focus" ? "One thing at a time." : "Take a mindful pause."}</h2></div><span className={`timer-status ${running ? "is-live" : ""}`}><i />{running ? "IN SESSION" : finished ? "COMPLETE" : "READY WHEN YOU ARE"}</span></div>
+      <div className="timer-card-head"><div><span className="eyebrow">YOUR FOCUS ROOM</span><h2>{mode === "focus" ? "One thing at a time." : "Take a mindful pause."}</h2>{activeTask && <div className="timer-task-context"><span>FOCUSING ON</span><strong>{activeTask.title}</strong></div>}</div><span className={`timer-status ${running ? "is-live" : ""}`}><i />{running ? "IN SESSION" : finished ? "COMPLETE" : "READY WHEN YOU ARE"}</span></div>
       <div className="timer-content">
         <div className="timer-modes">
           {modes.map(({ id, label, icon: Icon }) => <button key={id} className={mode === id ? "active" : ""} onClick={() => changeMode(id)} disabled={running}><Icon size={15} />{label}</button>)}

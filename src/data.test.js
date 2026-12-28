@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  addDaysToDateKey,
+  dateKey,
   getDailyFocusMinutes,
   getFocusMinutesForPeriod,
   getLifetimeFocusMinutes,
   getPeriodGoalProgress,
+  getTaskReminderTime,
+  getTaskStatus,
+  getWeekDates,
+  mergeSavedData,
+  normalizeTask,
 } from "./data";
 
 function localIso(year, month, day, hour = 12, minute = 0) {
@@ -21,6 +28,81 @@ describe("focus analytics date calculations", () => {
     ];
 
     expect(getDailyFocusMinutes(sessions, reference)).toBe(40);
+  });
+
+  describe("smart planner task data", () => {
+    it("migrates Today and Tomorrow tasks into local date keys without losing completion", () => {
+      const now = new Date(2026, 11, 28, 12);
+      const data = mergeSavedData({
+        tasks: [
+          { id: "today", title: "Today's task", due: "Today", done: false },
+          { id: "tomorrow", title: "Tomorrow's task", due: "Tomorrow", done: true },
+        ],
+      }, now);
+
+      expect(data.tasks.map(({ dueDate, completed }) => [dueDate, completed])).toEqual([
+        ["2026-12-28", false],
+        ["2026-12-29", true],
+      ]);
+      expect(normalizeTask({ id: "today", title: "Task", due: "Today" }, now).dueDate).toBe("2026-12-28");
+    });
+
+    it("rejects malformed tasks and safely normalizes optional planner fields", () => {
+      const task = normalizeTask({
+        id: " task-1 ",
+        title: " Read chapter ",
+        dueDate: "2026-02-31",
+        dueTime: "25:90",
+        priority: "urgent",
+        reminderEnabled: true,
+      }, new Date(2026, 0, 5, 12));
+
+      expect(task).toMatchObject({
+        id: "task-1",
+        title: "Read chapter",
+        dueDate: "2026-01-05",
+        dueTime: "",
+        priority: "medium",
+        completed: false,
+        reminderEnabled: false,
+      });
+      expect(normalizeTask({ id: "", title: "Invalid" })).toBeNull();
+      expect(normalizeTask({ id: "missing-title" })).toBeNull();
+    });
+
+    it("classifies overdue tasks using local dates and deadlines", () => {
+      const now = new Date(2026, 0, 6, 10);
+      expect(getTaskStatus({ dueDate: "2026-01-05", completed: false }, now)).toBe("overdue");
+      expect(getTaskStatus({ dueDate: "2026-01-06", dueTime: "09:00", completed: false }, now)).toBe("overdue");
+      expect(getTaskStatus({ dueDate: "2026-01-06", dueTime: "11:00", completed: false }, now)).toBe("today");
+      expect(getTaskStatus({ dueDate: "2026-01-07", completed: false }, now)).toBe("upcoming");
+      expect(getTaskStatus({ dueDate: "2026-01-05", completed: true }, now)).toBe("completed");
+    });
+
+    it("calculates opt-in reminders in local time and requires an explicit deadline time", () => {
+      const reminder = getTaskReminderTime({
+        dueDate: "2026-01-06",
+        dueTime: "10:00",
+        reminderEnabled: true,
+        reminderMinutesBefore: 30,
+      });
+
+      expect(reminder.getTime()).toBe(new Date(2026, 0, 6, 9, 30).getTime());
+      expect(getTaskReminderTime({
+        dueDate: "2026-01-06",
+        reminderEnabled: true,
+        reminderMinutesBefore: 30,
+      })).toBeNull();
+    });
+
+    it("creates Monday-to-Sunday weeks and handles year boundaries", () => {
+      const dates = getWeekDates(new Date(2027, 0, 1));
+      expect(dates.map(dateKey)).toEqual([
+        "2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31",
+        "2027-01-01", "2027-01-02", "2027-01-03",
+      ]);
+      expect(addDaysToDateKey("2026-12-31", 1)).toBe("2027-01-01");
+    });
   });
 
   it("includes the first and last day of a selected period", () => {

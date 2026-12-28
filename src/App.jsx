@@ -6,8 +6,9 @@ import AccountPanel from "./components/AccountPanel";
 import CloudConflictDialog from "./components/CloudConflictDialog";
 import Onboarding from "./components/Onboarding";
 import Welcome from "./components/Welcome";
-import { dateKey, initialData, mergeSavedData, readSavedData } from "./data";
+import { dateKey, getTaskDeadline, getTaskReminderTime, initialData, isDateKey, mergeSavedData, normalizeTask, readSavedData } from "./data";
 import { supabase, supabaseConfigError } from "./lib/supabase";
+import { getFocusTimerStorageKey } from "./lib/focusTimerState";
 import {
   chooseVerifiedAccountStart,
   clearAccountLocalData,
@@ -23,6 +24,7 @@ const Coach = lazy(() => import("./screens/Coach"));
 const Dashboard = lazy(() => import("./screens/Dashboard"));
 const Distractions = lazy(() => import("./screens/Distractions"));
 const FocusPage = lazy(() => import("./screens/FocusPage"));
+const Planner = lazy(() => import("./screens/Planner"));
 const Rewards = lazy(() => import("./screens/Rewards"));
 const Settings = lazy(() => import("./screens/Settings"));
 
@@ -61,6 +63,7 @@ export default function App() {
   const [cloudConflict, setCloudConflict] = useState(null);
   const [conflictBusy, setConflictBusy] = useState(false);
   const [cleanupRecoveryUserId, setCleanupRecoveryUserId] = useState(null);
+  const [focusTask, setFocusTask] = useState(null);
   const dataRef = useRef(data);
   const accountIdRef = useRef(null);
   const dataOwnerRef = useRef("anonymous");
@@ -71,6 +74,7 @@ export default function App() {
   const connectionRef = useRef(null);
   const authStateSequenceRef = useRef(0);
   const cleanupRecoveryUserIdRef = useRef(null);
+  const reminderNotifiedRef = useRef(new Set());
   const toastTimeout = useRef(0);
   dataRef.current = data;
 
@@ -106,6 +110,57 @@ export default function App() {
     window.clearTimeout(toastTimeout.current);
     toastTimeout.current = window.setTimeout(() => setToast(""), 3000);
   }, []);
+
+  useEffect(() => {
+    const owner = account?.id || "anonymous";
+    const checkReminders = () => {
+      const now = new Date();
+      for (const task of dataRef.current.tasks) {
+        if (!task.reminderEnabled || task.completed || !task.dueTime) continue;
+        const deadline = getTaskDeadline(task);
+        const reminderTime = getTaskReminderTime(task);
+        if (!deadline || !reminderTime) continue;
+        const marker = `focus-flow-reminder:${encodeURIComponent(owner)}:${task.id}:${task.dueDate}:${task.dueTime}:${task.reminderMinutesBefore}`;
+        if (reminderNotifiedRef.current.has(marker)) continue;
+        try {
+          if (window.localStorage.getItem(marker) === "1") {
+            reminderNotifiedRef.current.add(marker);
+            continue;
+          }
+        } catch (error) {
+          console.error("Could not check saved task reminder state.", error);
+        }
+        if (deadline.getTime() <= now.getTime()) {
+          reminderNotifiedRef.current.add(marker);
+          try {
+            window.localStorage.setItem(marker, "1");
+          } catch (error) {
+            console.error("Could not save an expired task reminder state.", error);
+          }
+          continue;
+        }
+        if (reminderTime.getTime() > now.getTime()) continue;
+        reminderNotifiedRef.current.add(marker);
+        try {
+          window.localStorage.setItem(marker, "1");
+        } catch (error) {
+          console.error("Could not save task reminder state.", error);
+        }
+        const reminderMessage = `Reminder: “${task.title}” is due ${Math.ceil((deadline.getTime() - now.getTime()) / 60000)} minutes from now.`;
+        notify(reminderMessage);
+        if ("Notification" in window && Notification.permission === "granted") {
+          try {
+            new Notification("Focus Flow · Task reminder", { body: reminderMessage });
+          } catch (error) {
+            console.error("Could not show the task reminder notification.", error);
+          }
+        }
+      }
+    };
+    checkReminders();
+    const interval = window.setInterval(checkReminders, 15000);
+    return () => window.clearInterval(interval);
+  }, [account?.id, notify]);
 
   const showAnonymousData = useCallback((status = "signed-out", error = "") => {
     sessionGuardRef.current.invalidate();
@@ -540,29 +595,120 @@ export default function App() {
     notify("Your focus space is ready. Make it yours ✦");
   }, [notify]);
 
-  const addTask = useCallback((title) => {
-    setData((current) => ({
-      ...current,
-      tasks: [...current.tasks, { id: crypto.randomUUID(), title, subject: "Personal", due: "Today", done: false }],
-    }));
-    notify("Added to today’s priorities");
+  const saveTask = useCallback(async (draft) => {
+    if (typeof draft.title !== "string" || !draft.title.trim() || draft.title.length > 200) {
+      throw new Error("Enter a task title up to 200 characters.");
+    }
+    if (typeof draft.description !== "string" || draft.description.length > 2000) {
+      throw new Error("Keep the task description under 2,000 characters.");
+    }
+    if (!isDateKey(draft.dueDate)) throw new Error("Choose a valid due date.");
+    if (draft.dueTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.dueTime)) {
+      throw new Error("Choose a valid due time.");
+    }
+    if (!["low", "medium", "high"].includes(draft.priority)) throw new Error("Choose a valid task priority.");
+    if (draft.reminderEnabled && (!draft.dueTime || ![5, 10, 15, 30, 60].includes(draft.reminderMinutesBefore))) {
+      throw new Error("A task reminder needs a due time and a valid reminder interval.");
+    }
+    if (draft.reminderEnabled && "Notification" in window && Notification.permission === "default") {
+      try {
+        const permission = await Notification.requestPermission();
+        if (permission !== "granted") notify("Browser alerts weren’t allowed; this reminder will still appear while FocusFlow is open.");
+      } catch (error) {
+        console.error("Could not request task notification permission.", error);
+        notify("Browser alerts could not be enabled; this reminder will still appear while FocusFlow is open.");
+      }
+    } else if (draft.reminderEnabled && !("Notification" in window)) {
+      notify("Browser alerts are unavailable; this reminder will appear while FocusFlow is open.");
+    }
+    const now = new Date().toISOString();
+    const normalizedTask = normalizeTask({
+      ...draft,
+      id: draft.id || crypto.randomUUID(),
+      createdAt: draft.createdAt || now,
+      updatedAt: now,
+    });
+    if (!normalizedTask) throw new Error("This task is missing a valid title or identifier.");
+    setData((current) => {
+      const exists = current.tasks.some((task) => task.id === normalizedTask.id);
+      return {
+        ...current,
+        tasks: exists
+          ? current.tasks.map((task) => task.id === normalizedTask.id ? normalizedTask : task)
+          : [...current.tasks, normalizedTask],
+      };
+    });
+    notify(draft.id ? "Task updated" : "Added to your planner");
   }, [notify]);
 
   const toggleTask = useCallback((task) => {
-    setData((current) => ({
-      ...current,
-      tasks: current.tasks.map((item) => item.id === task.id ? { ...item, done: !item.done } : item),
-      xp: task.done ? current.xp : current.xp + 15,
-    }));
-    notify(task.done ? "Task moved back to your list" : "A little win — +15 flow points");
+    setData((current) => {
+      const currentTask = current.tasks.find((item) => item.id === task.id);
+      if (!currentTask) return current;
+      const completed = !currentTask.completed;
+      return {
+        ...current,
+        tasks: current.tasks.map((item) => item.id === task.id ? {
+          ...item,
+          completed,
+          done: completed,
+          updatedAt: new Date().toISOString(),
+        } : item),
+        xp: completed ? current.xp + 15 : current.xp,
+      };
+    });
+    notify(task.completed ? "Task moved back to your list" : "A little win — +15 flow points");
   }, [notify]);
 
-  const completeSession = useCallback((mode, minutes) => {
-    setData((current) => ({
-      ...current,
-      sessions: [{ id: crypto.randomUUID(), startedAt: new Date().toISOString(), durationMinutes: minutes, type: mode }, ...current.sessions],
-      xp: mode === "focus" ? current.xp + Math.max(10, Math.round(minutes * 1.4)) : current.xp,
-    }));
+  const deleteTask = useCallback((task) => {
+    setData((current) => ({ ...current, tasks: current.tasks.filter((item) => item.id !== task.id) }));
+    notify("Task removed from your planner");
+  }, [notify]);
+
+  const startTaskFocus = useCallback((task) => {
+    const timerKey = getFocusTimerStorageKey(account?.id || "anonymous");
+    try {
+      const savedTimer = window.sessionStorage.getItem(timerKey);
+      if (savedTimer) {
+        const timer = JSON.parse(savedTimer);
+        const pausedFocus = timer.mode === "focus"
+          && !timer.finished
+          && Number.isFinite(timer.remaining)
+          && timer.remaining < timer.duration * 60;
+        if (timer.running || pausedFocus) {
+          setFocusTask(timer.task ? { ...timer.task, ownerId: account?.id || null } : null);
+          setPage("focus");
+          notify(timer.task?.title
+            ? `Finish or reset your current session for “${timer.task.title}” before starting another task.`
+            : "Finish or reset your current focus session before starting this task.");
+          return;
+        }
+      }
+    } catch (error) {
+      console.error("Could not verify the current focus timer before switching tasks.", error);
+      notify("Could not verify the current timer. Open the focus room and reset it before starting a task.");
+      return;
+    }
+    setFocusTask({ id: task.id, title: task.title, ownerId: account?.id || null });
+    setPage("focus");
+  }, [account?.id, notify]);
+
+  const completeSession = useCallback((mode, minutes, taskContext, timerRunId) => {
+    setData((current) => {
+      if (current.sessions.some((session) => session.timerRunId === timerRunId)) return current;
+      return {
+        ...current,
+        sessions: [{
+          id: crypto.randomUUID(),
+          timerRunId,
+          startedAt: new Date().toISOString(),
+          durationMinutes: minutes,
+          type: mode,
+          ...(mode === "focus" && taskContext?.id ? { taskId: taskContext.id, taskTitle: taskContext.title } : {}),
+        }, ...current.sessions],
+        xp: mode === "focus" ? current.xp + Math.max(10, Math.round(minutes * 1.4)) : current.xp,
+      };
+    });
     if (mode === "focus") notify(`Beautiful focus session. +${Math.max(10, Math.round(minutes * 1.4))} flow points ✦`);
     else notify("Break complete. Ready when you are.");
     if (data.settings.notifications && "Notification" in window && Notification.permission === "granted") {
@@ -657,6 +803,7 @@ export default function App() {
     onNavigate: setPage,
     onToast: notify,
   };
+  const activeFocusTask = focusTask?.ownerId === (account?.id || null) ? focusTask : null;
   const todayKey = dateKey(new Date());
   const focusToday = data.sessions
     .filter((session) => session.type === "focus" && dateKey(new Date(session.startedAt)) === todayKey)
@@ -673,7 +820,10 @@ export default function App() {
   let pageContent;
   switch (page) {
     case "focus":
-      pageContent = <FocusPage {...props} onComplete={completeSession} />;
+      pageContent = <FocusPage {...props} task={activeFocusTask} timerOwner={account?.id || "anonymous"} onComplete={completeSession} />;
+      break;
+    case "planner":
+      pageContent = <Planner {...props} onSaveTask={saveTask} onToggleTask={toggleTask} onDeleteTask={deleteTask} onStartFocus={startTaskFocus} />;
       break;
     case "distractions":
       pageContent = <Distractions selectedApps={data.selectedApps} rules={data.rules} onToggleApp={toggleApp} onToggleRule={toggleRule} onToast={notify} />;
@@ -691,7 +841,7 @@ export default function App() {
       pageContent = <Settings profile={data.profile} backupData={data} settings={data.settings} account={account} onProfileChange={saveProfile} onSettingChange={changeSetting} onReset={resetData} onToast={notify} accountPanel={<AccountPanel user={account} status={cloudStatus} error={cloudError} isConfigured={Boolean(supabase)} configError={supabaseConfigError} onSignIn={signIn} onSignUp={signUp} onSignOut={signOut} onRetry={retryCloudSync} onImportLegacy={importLegacyData} onDeleteAccount={deleteAccount} cleanupRecoveryPending={Boolean(cleanupRecoveryUserId)} onRetryLocalCleanup={retryLocalCleanup} />} />;
       break;
     default:
-      pageContent = <Dashboard {...props} onAddTask={addTask} onToggleTask={toggleTask} />;
+      pageContent = <Dashboard {...props} onSaveTask={saveTask} onToggleTask={toggleTask} onDeleteTask={deleteTask} onStartFocus={startTaskFocus} />;
   }
 
   return (

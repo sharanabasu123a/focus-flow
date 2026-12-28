@@ -14,8 +14,9 @@ Create a production build with `npm run build`, then preview it with `npm run pr
 ## Frontend features
 
 - Animated welcome and guided onboarding with personalized study preferences
-- Dashboard task list, focus goals, progress, streaks, and XP
+- Dashboard task list and weekly planner with custom deadlines, priorities, task descriptions, completion controls, and task-linked focus stats
 - Focus, short-break, and long-break timers with pause/resume, sound, and session history
+- Optional task deadline reminders while Focus Flow is open; browser notifications require permission and are not delivered reliably while the browser is closed
 - Distraction app selections and locally saved focus rules
 - Weekly and monthly analytics, achievements, and a personalized coach
 - Profile, accent, reminder, backup-export, and reset controls

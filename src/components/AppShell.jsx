@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
-  BarChart3, Bell, BookOpen, ChevronDown, Flame, Focus, Gift, LayoutDashboard,
+  BarChart3, Bell, BookOpen, CalendarDays, ChevronDown, Flame, Focus, Gift, LayoutDashboard,
   Menu, MessageCircle, Settings2, ShieldCheck, Sparkles, X,
 } from "lucide-react";
 
 const navigation = [
   { id: "home", label: "Overview", icon: LayoutDashboard, group: "WORKSPACE" },
+  { id: "planner", label: "Planner", icon: CalendarDays, group: "WORKSPACE" },
   { id: "focus", label: "Focus room", icon: Focus, group: "WORKSPACE" },
   { id: "distractions", label: "Distractions", icon: ShieldCheck, group: "WORKSPACE" },
   { id: "analytics", label: "Insights", icon: BarChart3, group: "GROW" },
@@ -72,7 +73,7 @@ export function AppShell({ page, onNavigate, profile, xp, children }) {
         </div>
       </main>
       <div className="mobile-bottom-nav">
-        {navigation.slice(0, 4).map(({ id, icon: Icon, label }) => <button key={id} className={page === id ? "active" : ""} onClick={() => navigate(id)} aria-label={label}><Icon size={19} /><span>{label === "Overview" ? "Home" : label.split(" ")[0]}</span></button>)}
+        {[navigation[0], navigation[1], navigation[2], navigation.find((item) => item.id === "analytics")].map(({ id, icon: Icon, label }) => <button key={id} className={page === id ? "active" : ""} onClick={() => navigate(id)} aria-label={label}><Icon size={19} /><span>{label === "Overview" ? "Home" : label === "Focus room" ? "Focus" : label.split(" ")[0]}</span></button>)}
       </div>
       <AnimatePresence>
         {sidebarOpen && <button className="sidebar-mobile-close" onClick={() => setSidebarOpen(false)} aria-label="Close menu"><X size={18} /></button>}

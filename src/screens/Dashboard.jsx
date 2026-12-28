@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis } from "recharts";
 import {
-  ArrowDownRight, ArrowRight, ArrowUpRight, BookOpen, Check, Clock3, Flame, Plus,
+  ArrowDownRight, ArrowRight, ArrowUpRight, CalendarDays, Check, Clock3, Flame,
   Sparkles, Target, Trophy, Zap,
 } from "lucide-react";
-import { formatMinutes, getDailyFocusMinutes, getStreak, getWeekData } from "../data";
-import FocusTimer from "../components/FocusTimer";
+import { dateKey, formatMinutes, getDailyFocusMinutes, getStreak, getTaskStatus, getWeekData } from "../data";
+import { AddTaskButton, TaskEditor, TaskSection } from "../components/TaskComponents";
 
 const greeting = () => {
   const hour = new Date().getHours();
@@ -22,11 +22,11 @@ function MetricCard({ label, value, meta, icon: Icon, tone, trend }) {
   );
 }
 
-export default function Dashboard({ profile, tasks, sessions, xp, onNavigate, onAddTask, onToggleTask }) {
-  const [taskTitle, setTaskTitle] = useState("");
+export default function Dashboard({ profile, tasks, sessions, xp, onNavigate, onSaveTask, onToggleTask, onDeleteTask, onStartFocus }) {
+  const [editor, setEditor] = useState(null);
   const todayMinutes = getDailyFocusMinutes(sessions, new Date());
-  const todayTasks = tasks.filter((task) => task.due === "Today" || !task.due);
-  const doneToday = todayTasks.filter((task) => task.done).length;
+  const todayTasks = tasks.filter((task) => task.dueDate === dateKey(new Date()));
+  const doneToday = todayTasks.filter((task) => task.completed).length;
   const score = Math.min(100, Math.round((todayMinutes / Math.max(1, profile.dailyGoalMinutes) * 70) + (doneToday / Math.max(1, todayTasks.length) * 30)));
   const weekData = getWeekData(sessions);
   const streak = getStreak(sessions);
@@ -35,12 +35,16 @@ export default function Dashboard({ profile, tasks, sessions, xp, onNavigate, on
   const levelProgress = xp % 500 / 500 * 100;
   const firstName = profile.name?.trim().split(/\s+/)[0] || "friend";
 
-  function addTask(event) {
-    event.preventDefault();
-    if (!taskTitle.trim()) return;
-    onAddTask(taskTitle.trim());
-    setTaskTitle("");
+  function deleteTask(task) {
+    if (window.confirm(`Delete “${task.title}”? This cannot be undone.`)) onDeleteTask(task);
   }
+
+  const taskSections = [
+    { id: "overdue", title: "Overdue", emptyText: "No overdue tasks. Keep that breathing room." },
+    { id: "today", title: "Due today", emptyText: "Nothing due today. You're right on track." },
+    { id: "upcoming", title: "Upcoming", emptyText: "Nothing else scheduled yet." },
+    { id: "completed", title: "Completed", emptyText: "Finished tasks will show up here." },
+  ].map((section) => ({ ...section, tasks: tasks.filter((task) => getTaskStatus(task) === section.id) }));
 
   return (
     <div className="dashboard-screen">
@@ -62,11 +66,8 @@ export default function Dashboard({ profile, tasks, sessions, xp, onNavigate, on
             <div className="focus-hero-visual"><div className="hero-visual-orbit orbit-a" /><div className="hero-visual-orbit orbit-b" /><div className="hero-visual-core"><div className="hero-core-inner"><span>YOUR NEXT</span><strong>{profile.focusMinutes}<i>m</i></strong><small>FOCUS SESSION</small></div></div><span className="hero-visual-star star-a">✦</span><span className="hero-visual-star star-b">·</span><span className="hero-visual-star star-c">✧</span></div>
           </div>
           <section className="card tasks-card">
-            <div className="section-title-row"><div><span className="eyebrow">ONE THING AT A TIME</span><h2>Today’s priorities <span className="count-pill">{todayTasks.length}</span></h2></div><button className="icon-link" onClick={() => onNavigate("focus")} aria-label="Go to focus room"><ArrowRight size={17} /></button></div>
-            <form className="quick-task-form" onSubmit={addTask}><Plus size={16} /><input value={taskTitle} onChange={(event) => setTaskTitle(event.target.value)} placeholder="Add a little something to your list..." aria-label="New task" /><button type="submit" disabled={!taskTitle.trim()}>Add task</button></form>
-            <div className="task-list">
-              {todayTasks.length === 0 ? <div className="empty-inline"><Sparkles size={16} /> Nothing on the list yet — enjoy the breathing room, or add a task above.</div> : todayTasks.map((task) => <div className={`dashboard-task ${task.done ? "task-done" : ""}`} key={task.id}><button className={`task-checkbox ${task.done ? "checked" : ""}`} onClick={() => onToggleTask(task)} aria-label={`${task.done ? "Reopen" : "Complete"} ${task.title}`}>{task.done && <Check size={13} />}</button><div className="task-copy"><strong>{task.title}</strong><span><BookOpen size={12} /> {task.subject || "Personal"} <i>·</i> {task.due || "Today"}</span></div><span className={`task-priority ${task.done ? "priority-done" : ""}`}>{task.done ? "DONE" : "UP NEXT"}</span></div>)}
-            </div>
+            <div className="planner-selected-day dashboard-task-heading"><div><span className="eyebrow">ONE THING AT A TIME</span><h2>Your tasks <span className="count-pill">{tasks.filter((task) => !task.completed).length}</span></h2></div><div className="dashboard-task-actions"><button type="button" className="text-button" onClick={() => onNavigate("planner")}><CalendarDays size={14} /> Planner <ArrowRight size={14} /></button><AddTaskButton onClick={() => setEditor({ dueDate: dateKey(new Date()) })} /></div></div>
+            {taskSections.map((section) => <TaskSection key={section.id} {...section} sessions={sessions} onToggle={onToggleTask} onEdit={setEditor} onDelete={deleteTask} onStartFocus={onStartFocus} />)}
           </section>
         </div>
         <div className="dashboard-right-stack">
@@ -86,6 +87,7 @@ export default function Dashboard({ profile, tasks, sessions, xp, onNavigate, on
       <section className="level-strip card">
         <span className="level-icon"><Trophy size={18} /></span><div className="level-copy"><strong>Every little win adds up.</strong><span>Keep going to unlock your next level.</span></div><div className="level-progress-wrap"><div className="level-progress-text"><span>LEVEL {level} <i>EXPLORER</i></span><strong>{xp % 500}<small> / 500 XP</small></strong></div><div className="progress-track"><span style={{ width: `${levelProgress}%` }} /></div></div><button className="level-link" onClick={() => onNavigate("rewards")}>See rewards <ArrowRight size={14} /></button>
       </section>
+      {editor && <TaskEditor task={editor.id ? editor : null} initialDate={editor.dueDate || dateKey(new Date())} onClose={() => setEditor(null)} onSave={onSaveTask} />}
     </div>
   );
 }
